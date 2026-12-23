@@ -60,7 +60,7 @@ $env = docrake search "API_KEY" --json 2>$null | ConvertFrom-Json
 $env.data.hits | Select-Object path, matches
 ```
 
-The database defaults to `index.db` **next to the executable**, independent of the current working directory. Override order: `-d/--db` > `DOCRAKE_DB` environment variable > exe directory default.
+The database defaults to `index.db` **next to the executable**, independent of the current working directory. Override order: `-d/--db` > `DOCRAKE_DB` environment variable > exe directory default. Missing parent directories are created automatically when writing (`-d "E:\new\path\my.db"` needs no `mkdir`); read-only commands (`search`, `stats`) never create directories.
 
 ---
 
@@ -272,6 +272,8 @@ To store the database elsewhere (default is next to the exe), add `-d` to any co
 docrake -d "E:\Index\my.db" index "D:\My Documents" --sync
 docrake -d "E:\Index\my.db" search "API_KEY"
 ```
+
+The parent directory is created automatically if it doesn't exist — handy for scripts pointing `-d` at a fresh path. Read-only commands won't create directories, so a wrong `-d` still fails with "no index yet" instead of silently making empty folders.
 
 Or set the `DOCRAKE_DB` environment variable so no command needs `-d`.
 

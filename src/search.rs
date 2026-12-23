@@ -138,7 +138,7 @@ fn match_search(
         "SELECT f.file_path, f.file_name, f.file_ext, f.file_size, f.file_mtime, \
                 COALESCE(f.content_text,''), bm25(files_search, 2.0, 4.0, 1.0) AS score \
          FROM files_search s JOIN files f ON f.id=s.rowid \
-         WHERE files_search MATCH ?1 {}{} {} LIMIT ?2",
+         WHERE files_search MATCH ? {}{} {} LIMIT ?",
         ext_clause, root_clause, order
     );
     let mut query_params: Vec<&dyn rusqlite::ToSql> = vec![&phrase];
@@ -223,14 +223,14 @@ fn like_search(
         "SELECT f.file_path, f.file_name, f.file_ext, f.file_size, f.file_mtime, \
                 f.content_text \
          FROM files f WHERE 1=1 \
-         AND (f.content_text LIKE ?1 ESCAPE '\\' OR f.file_name LIKE ?1 ESCAPE '\\') \
+         AND (f.content_text LIKE ? ESCAPE '\\' OR f.file_name LIKE ? ESCAPE '\\') \
          {}{} {}",
         ext_clause,
         root_clause,
         order_by(args, false)
     );
 
-    let mut p: Vec<&dyn rusqlite::ToSql> = vec![&pattern];
+    let mut p: Vec<&dyn rusqlite::ToSql> = vec![&pattern, &pattern];
     for v in &ext_vals {
         p.push(v);
     }
@@ -320,7 +320,7 @@ fn browse(
     let sql = format!(
         "SELECT f.file_path, f.file_name, f.file_ext, f.file_size, f.file_mtime, \
                 COALESCE(f.content_text,'') \
-         FROM files f WHERE 1=1 {}{} {} LIMIT ?1 OFFSET ?2",
+         FROM files f WHERE 1=1 {}{} {} LIMIT ? OFFSET ?",
         ext_clause, root_clause, order
     );
     let mut p: Vec<&dyn rusqlite::ToSql> = Vec::new();
@@ -457,4 +457,42 @@ fn make_snippets(body: &str, query: &str, radius: usize) -> Vec<Snippet> {
         out.push(Snippet { text, ranges });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_use_positional_params() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::index::init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files(file_path,file_name,file_ext,file_size,file_mtime,content_text,error) \
+             VALUES ('d:/docs/a.txt','a.txt','txt',10,1.0,'铁路投资系统',NULL)",
+            [],
+        )
+        .unwrap();
+        let base = SearchArgs {
+            query: None,
+            limit: 20,
+            offset: 0,
+            exts: vec!["txt".to_string()],
+            root: Some("d:/docs".to_string()),
+            sort: SortKey::Relevance,
+            mode: SearchMode::Auto,
+            snippet_chars: 60,
+            list: false,
+        };
+        let mut a = base.clone();
+        a.query = Some("铁路投资系统".to_string());
+        assert_eq!(match_search(&conn, &a, "match", 20, 0, 60).unwrap().total, 1);
+
+        let mut b = base.clone();
+        b.query = Some("铁路".to_string());
+        assert_eq!(like_search(&conn, &b, "like", 20, 0, 60).unwrap().total, 1);
+
+        let c = base;
+        assert_eq!(browse(&conn, &c, 20, 0, 60).unwrap().total, 1);
+    }
 }

@@ -15,8 +15,14 @@ pub fn now_secs() -> f64 {
         .as_secs_f64()
 }
 
-/// 打开写连接：若 DB 不存在则创建并初始化 schema。
+/// 打开写连接：若 DB 或父目录不存在则自动创建并初始化 schema。
 pub fn open_write(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建数据库目录 {:?}", parent))?;
+        }
+    }
     let is_new = !path.exists();
     let conn = Connection::open_with_flags(
         path,
@@ -219,4 +225,24 @@ pub fn take_pending(conn: &Connection, limit: usize) -> Result<Vec<PendingTask>>
 pub fn remove_pending(conn: &Connection, path: &str) -> Result<()> {
     conn.execute("DELETE FROM pending WHERE file_path=?1", params![path])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_write_creates_missing_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a/b/c/docrake.db");
+        assert!(!db.parent().unwrap().exists());
+        let conn = open_write(&db).unwrap();
+        assert!(db.exists());
+        assert_eq!(get_meta(&conn, "schema_version").as_deref(), Some(SCHEMA_VERSION));
+        drop(conn);
+        // open_read 不应创建目录
+        let missing = dir.path().join("not/created/docrake.db");
+        assert!(open_read(&missing).is_err());
+        assert!(!missing.parent().unwrap().exists());
+    }
 }

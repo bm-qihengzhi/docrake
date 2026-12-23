@@ -60,7 +60,7 @@ $env = docrake search "密钥存储" --json 2>$null | ConvertFrom-Json
 $env.data.hits | Select-Object path, matches
 ```
 
-数据库默认位于 **exe 同目录的 `index.db`**，与 CWD 无关。覆盖顺序：`-d/--db` > `DOCRAKE_DB` > exe 同目录默认。
+数据库默认位于 **exe 同目录的 `index.db`**，与 CWD 无关。覆盖顺序：`-d/--db` > `DOCRAKE_DB` > exe 同目录默认。写库时若父目录不存在会自动创建（`-d "E:\新路径\my.db"` 无需先 `mkdir`）；只读命令（`search`、`stats`）不会创建目录。
 
 ---
 
@@ -272,6 +272,8 @@ docrake clear --all --yes
 docrake -d "E:\索引\my.db" index "D:\我的文档" --sync
 docrake -d "E:\索引\my.db" search "密钥存储"
 ```
+
+父目录不存在时会自动创建，脚本里指定任意新的 `-d` 路径都不用先建目录。只读命令不会创建目录，因此 `-d` 写错时仍会报"尚未建立索引"，不会悄悄产生空文件夹。
 
 也可以设置环境变量 `DOCRAKE_DB`，以后所有命令都不用带 `-d`。
 
