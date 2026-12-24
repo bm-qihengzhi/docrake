@@ -10,8 +10,8 @@ pub const SCHEMA_VERSION: &str = "2"; // v2: FTS5 detail=none（需重建索引�
 /// 首次 index 同步推进的时间/数量上限，其余交给短命 helper 渐进消化。
 pub const FIRST_BATCH_SECS: u64 = 10;
 pub const FIRST_BATCH_DOCS: usize = 2000;
-/// helper 单次运行时长（秒）
-pub const HELPER_BUDGET_SECS: u64 = 25;
+/// helper 单次运行时长（秒）：主进程退出后继续存活 30 秒
+pub const HELPER_BUDGET_SECS: u64 = 30;
 
 /// 默认索引的纯文本 / 配置扩展名（不含代码与大体积数据文件）。
 /// json/jsonl 体积大且多为程序数据，默认排除，需要时 --ext json 显式开启。

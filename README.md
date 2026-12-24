@@ -264,7 +264,7 @@ docrake clear "D:\My Documents" --yes
 docrake clear --all --yes
 ```
 
-**`clear` and `rebuild` only touch the index database — your source files are never modified or deleted.** Because clearing is destructive, `--yes` is required explicitly; there is no interactive prompt.
+**`clear` and `rebuild` only touch the index database — your source files are never modified or deleted.** Because clearing is destructive, `--yes` is required explicitly; there is no interactive prompt. `clear` waits for any active helper to finish before touching the database (returns `ACTIVE_HELPER` if it doesn't stop in time), and `clear --vacuum` reclaims freed space after partial clearing.
 
 To store the database elsewhere (default is next to the exe), add `-d` to any command:
 
@@ -302,7 +302,7 @@ Every command, success or failure, writes exactly one JSON object to stdout (sna
 {
   "ok": true,
   "command": "search",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "data": {
     "query": "project docs",
     "strategy": "match",
@@ -357,8 +357,8 @@ Indexing progress goes to stderr only, never polluting stdout: `\r` in-place ref
 
 1. **Scan and compare**: reads only paths, modification times, and sizes; unchanged files are skipped.
 2. **Build a pending queue**: sorted by document priority — office documents and Markdown first, plain text/config next, logs and program artifacts last.
-3. **First batch synchronously**: at most 10 s or 2,000 files; when it returns, real documents are already searchable.
-4. **The rest progressively**: pending items are consumed by a short-lived background task (auto-exits after 25 s, no daemon, no service registration); each search also nudges it forward. The `index_progress` field in search results shows completion.
+3. **First batch synchronously**: time budget of 10 s (or 2,000 files); when it returns, real documents are already searchable. Unprocessed items stay in the pending queue. A single unusually large file (e.g. an 11 MB PDF) may run past the budget because its extraction cannot be interrupted mid-way.
+4. **The rest progressively**: pending items are consumed by a short-lived background task that keeps running for up to 30 s after the calling process exits (no daemon, no service registration). Each `search` re-arms it if idle, so the index gets fuller the more you use it. A `<db>.helper.lock` PID file prevents duplicate helpers; the helper runs at reduced priority and yields between batches so foreground searches stay responsive. The `index_progress` field in search results shows completion.
 
 **For scripts**: the background task is fully isolated from the calling process, so scripts get stdout and exit immediately. For deterministic behavior, use `--sync` to build everything or `--no-helper` to disable background advancement.
 

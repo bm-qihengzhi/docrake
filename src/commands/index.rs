@@ -184,11 +184,22 @@ pub fn run_inner_with_progress(
     let t0 = Instant::now();
     let (tasks, mut report) = collect_plan(args, db, progress)?;
 
-    // 写入待办队列（覆盖旧队列），然后同步推进首批
+    // 写入待办队列（覆盖旧队列），单事务保证原子性；失败回滚，旧队列不受影响
     {
         let conn = index::open_write(db)?;
-        index::clear_pending(&conn)?;
-        index::queue_pending(&conn, &tasks)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = (|| -> Result<()> {
+            index::clear_pending(&conn)?;
+            index::queue_pending(&conn, &tasks)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
 
     if args.dry_run {
@@ -207,7 +218,8 @@ pub fn run_inner_with_progress(
     };
 
     let t_proc = Instant::now();
-    let (processed, failed) = process_pending(db, jobs, args.batch, max_docs, max_secs, progress)?;
+    let (processed, failed) =
+        process_pending(db, jobs, args.batch, max_docs, max_secs, progress, false)?;
     report.failed = failed;
     report.indexed = processed;
     report.extract_ms = t_proc.elapsed().as_secs_f64() * 1000.0;
@@ -252,9 +264,15 @@ pub fn process_pending(
     max_docs: usize,
     max_secs: u64,
     progress: &ProgressReporter,
+    polite: bool,
 ) -> Result<(usize, usize)> {
     let batch = batch.max(1);
     let start = Instant::now();
+    let deadline = if max_secs == u64::MAX {
+        None
+    } else {
+        Some(start + std::time::Duration::from_secs(max_secs))
+    };
     let mut total_processed = 0usize;
     let mut total_failed = 0usize;
     // 进度分母固定为本次开始时的待办总数，避免显示为「本批 2000/2000」
@@ -291,7 +309,9 @@ pub fn process_pending(
 
         // upsert 并行提取 + 有界 channel + 单 writer 批量 commit
         if !upserts.is_empty() {
-            let (n, f) = run_upsert_batch(db, upserts, jobs, batch, progress, total_processed, total_work)?;
+            let (n, f) = run_upsert_batch(
+                db, upserts, jobs, batch, progress, total_processed, total_work, deadline, polite,
+            )?;
             total_processed += n;
             total_failed += f;
         }
@@ -315,6 +335,8 @@ fn run_upsert_batch(
     progress: &ProgressReporter,
     base_done: usize,
     total_work: usize,
+    deadline: Option<Instant>,
+    polite: bool,
 ) -> Result<(usize, usize)> {
     let (tx, rx) = mpsc::sync_channel::<ExtractedRecord>(jobs * 2);
     let pool = ThreadPoolBuilder::new().num_threads(jobs).build()?;
@@ -324,6 +346,10 @@ fn run_upsert_batch(
         pool.install(|| {
             use rayon::prelude::*;
             tasks.par_iter().for_each(|t| {
+                // 硬性时间上限：首批最多 10 秒，超时即跳过剩余任务
+                if deadline.map_or(false, |d| Instant::now() >= d) {
+                    return;
+                }
                 let name = t.name.clone();
                 let ext = t.ext.clone();
                 let mut out = ExtractedRecord {
@@ -382,6 +408,10 @@ fn run_upsert_batch(
         };
 
         for rec in rx {
+            // 硬性时间上限：超时即停止消费，未处理的任务仍留在 pending 表
+            if deadline.map_or(false, |d| Instant::now() >= d) {
+                break;
+            }
             if rec.error.is_some() {
                 failed += 1;
             }
@@ -390,6 +420,10 @@ fn run_upsert_batch(
             if buffer.len() >= batch {
                 flush(&conn, &mut buffer)?;
                 conn.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
+                // helper 每批提交后短暂让路，把磁盘 IO 让给前台搜索
+                if polite {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
             }
             writer_progress.tick(
                 base_done + n,

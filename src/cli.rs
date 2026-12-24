@@ -186,4 +186,8 @@ pub struct ClearArgs {
     /// 显式确认（无交互提示）
     #[arg(long)]
     pub yes: bool,
+
+    /// 清除后执行 VACUUM 回收数据库空间（--all 时无意义）
+    #[arg(long)]
+    pub vacuum: bool,
 }
