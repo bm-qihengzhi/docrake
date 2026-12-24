@@ -48,6 +48,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_helper: bool,
 
+    /// 内部用：派生 helper 的原始主进程 PID，用于链式续拉判活
+    #[arg(long, global = true, hide = true)]
+    pub origin_pid: Option<u32>,
+
     #[command(subcommand)]
     pub command: Command,
 }

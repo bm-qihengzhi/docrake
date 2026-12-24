@@ -158,7 +158,7 @@ fn release_lock(db: &Path) {
 /// std::process::Command 在 Windows 上会继承父进程的可继承句柄（如 Python
 /// capture_output=True 创建的 stdout 管道），导致调用方等到 helper 退出才收到 EOF。
 #[cfg(windows)]
-fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
+fn spawn_detached(exe: &Path, db: &Path, origin_pid: u32) -> std::io::Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -207,9 +207,10 @@ fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
     }
 
     let cmd = format!(
-        "\"{}\" -d \"{}\" --no-helper -q index-tick",
+        "\"{}\" -d \"{}\" --no-helper -q --origin-pid {} index-tick",
         exe.display(),
-        db.display()
+        db.display(),
+        origin_pid
     );
     let exe_w: Vec<u16> = OsStr::new(exe).encode_wide().chain(Some(0)).collect();
     let mut cmd_w: Vec<u16> = OsStr::new(&cmd).encode_wide().chain(Some(0)).collect();
@@ -243,12 +244,14 @@ fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
+fn spawn_detached(exe: &Path, db: &Path, origin_pid: u32) -> std::io::Result<()> {
     Command::new(exe)
         .arg("-d")
         .arg(db)
         .arg("--no-helper")
         .arg("-q")
+        .arg("--origin-pid")
+        .arg(origin_pid.to_string())
         .arg("index-tick")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -257,8 +260,14 @@ fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// 检查当前是否已有活跃 helper；若无则原子占位并派生一个。
+/// 检查当前是否已有活跃 helper；若无则原子占位并派生一个，
+/// 并把当前进程 PID 作为原始主进程 PID 透传给 helper。
 pub fn spawn_helper(db: &Path) -> bool {
+    spawn_helper_with_origin(db, std::process::id())
+}
+
+/// 链式续拉时透传原始主进程 PID，避免链条永远自我延续。
+pub fn spawn_helper_with_origin(db: &Path, origin_pid: u32) -> bool {
     if !try_acquire_lock(db) {
         return false;
     }
@@ -266,7 +275,7 @@ pub fn spawn_helper(db: &Path) -> bool {
         release_lock(db);
         return false;
     };
-    if spawn_detached(&exe, db).is_err() {
+    if spawn_detached(&exe, db, origin_pid).is_err() {
         release_lock(db);
         return false;
     }
@@ -297,11 +306,24 @@ fn lower_priority() {
 }
 
 /// helper 进程入口：消费 pending 队列，最多运行 HELPER_BUDGET_SECS 秒。
-pub fn run_tick(db: &Path) -> i32 {
+/// 主进程仍存活且 pending 未清空时，释放锁后链式拉起下一轮；主进程退出则本轮结束后停止。
+pub fn run_tick(db: &Path, origin_pid: Option<u32>) -> i32 {
     lower_priority();
     adopt_lock(db);
     let code = run_tick_inner(db);
     release_lock(db);
+    if code == 0 {
+        if let Some(origin) = origin_pid {
+            if process_alive(origin) {
+                let pending = index::open_write(db)
+                    .map(|c| index::pending_count(&c))
+                    .unwrap_or(0);
+                if pending > 0 {
+                    let _ = spawn_helper_with_origin(db, origin);
+                }
+            }
+        }
+    }
     code
 }
 
