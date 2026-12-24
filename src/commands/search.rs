@@ -73,8 +73,9 @@ pub fn run(args: &SearchArgs, db: &Path, as_json: bool, no_helper: bool) -> i32 
         None
     };
 
-    // 结果计算完毕，派生短命 helper 推进索引（不继承标准流，脚本零等待）
-    if !no_helper && pending > 0 {
+    // 结果计算完毕，派生短命 helper：有待办则消费，否则按节流间隔做自动增量刷新
+    // （进程锁 + CreateProcessW 不继承句柄，脚本零等待）
+    if !no_helper {
         let _ = helper::spawn_helper(db);
     }
 

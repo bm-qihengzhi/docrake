@@ -12,6 +12,8 @@ pub const FIRST_BATCH_SECS: u64 = 10;
 pub const FIRST_BATCH_DOCS: usize = 2000;
 /// helper 单次运行时长（秒）：主进程退出后继续存活 30 秒
 pub const HELPER_BUDGET_SECS: u64 = 30;
+/// search 触发自动增量扫描的最小间隔（秒），避免高频搜索反复全盘扫描
+pub const INCREMENTAL_SCAN_INTERVAL_SECS: u64 = 300;
 
 /// 默认索引的纯文本 / 配置扩展名（不含代码与大体积数据文件）。
 /// json/jsonl 体积大且多为程序数据，默认排除，需要时 --ext json 显式开启。

@@ -55,6 +55,7 @@ fn collect_plan(
     args: &IndexArgs,
     db: &Path,
     progress: &ProgressReporter,
+    retry_errors: bool,
 ) -> Result<(Vec<PendingTask>, IndexReport)> {
     let t0 = Instant::now();
     let conn = index::open_write(db)?;
@@ -102,7 +103,7 @@ fn collect_plan(
         let need = match meta.get(&f.path) {
             None => true,
             Some((m, s, has_err)) => {
-                if *has_err {
+                if *has_err && retry_errors {
                     true
                 } else if args.full {
                     true
@@ -181,8 +182,11 @@ pub fn run_inner_with_progress(
     progress: &ProgressReporter,
     no_helper: bool,
 ) -> Result<IndexReport> {
+    // 短等活跃 helper 退出，避免与后台自动刷新同时重写 pending 队列
+    let _ = crate::helper::wait_until_idle(db, std::time::Duration::from_secs(2));
+
     let t0 = Instant::now();
-    let (tasks, mut report) = collect_plan(args, db, progress)?;
+    let (tasks, mut report) = collect_plan(args, db, progress, true)?;
 
     // 写入待办队列（覆盖旧队列），单事务保证原子性；失败回滚，旧队列不受影响
     {
@@ -253,6 +257,53 @@ pub fn run_inner_with_progress(
         )?;
     }
     Ok(report)
+}
+
+/// search 触发的自动增量刷新：按已注册根做三态比对，生成待办队列。
+/// 不重试 error 记录（避免后台反复啃永久损坏文件），roots 为空时直接返回 0。
+pub fn incremental_refresh(db: &Path) -> Result<usize> {
+    {
+        let conn = index::open_write(db)?;
+        if index::list_roots(&conn)?.is_empty() {
+            return Ok(0);
+        }
+    }
+    let args = IndexArgs {
+        roots: Vec::new(),
+        all_roots: true,
+        full: false,
+        sync: false,
+        jobs: None,
+        batch: crate::config::DEFAULT_BATCH,
+        exts: Vec::new(),
+        excludes: Vec::new(),
+        includes: Vec::new(),
+        max_size: crate::config::DEFAULT_MAX_SIZE,
+        hidden: false,
+        dry_run: false,
+        on_error: crate::cli::OnError::Skip,
+        no_sync_cap: false,
+    };
+    let progress = ProgressReporter::new(false, true);
+    let (tasks, _report) = collect_plan(&args, db, &progress, false)?;
+    if tasks.is_empty() {
+        return Ok(0);
+    }
+    let conn = index::open_write(db)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let result = (|| -> Result<()> {
+        index::clear_pending(&conn)?;
+        index::queue_pending(&conn, &tasks)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
+    Ok(tasks.len())
 }
 
 /// 消费待办队列的核心管线（首批同步与短命 helper 共用）。
@@ -441,4 +492,64 @@ fn run_upsert_batch(
     let result = writer_handle.join().map_err(|_| anyhow::anyhow!("写库线程 panic"))??;
     let _ = batch_size;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_refresh_detects_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = index::open_write(&db).unwrap();
+        assert_eq!(incremental_refresh(&db).unwrap(), 0); // 无 roots 时不扫
+
+        let root = normalize_path(dir.path());
+        index::register_root(&conn, &root, 1.0).unwrap();
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, "hello docrake").unwrap();
+
+        // 首次刷新：新增 1 条
+        assert_eq!(incremental_refresh(&db).unwrap(), 1);
+        let tasks = index::take_pending(&conn, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].op, "upsert");
+        index::remove_pending(&conn, &tasks[0].path).unwrap();
+
+        // 消费待办后写入 files 表
+        let rec = ExtractedRecord {
+            path: tasks[0].path.clone(),
+            name: tasks[0].name.clone(),
+            ext: tasks[0].ext.clone(),
+            size: tasks[0].size,
+            mtime: tasks[0].mtime,
+            content: Some("hello docrake".to_string()),
+            error: None,
+            missing: false,
+        };
+        index::upsert(&conn, &rec, 2.0).unwrap();
+        drop(conn);
+
+        // 无变动时刷新不生成待办
+        assert_eq!(incremental_refresh(&db).unwrap(), 0);
+
+        // 修改文件后刷新：检测到 1 条更新
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&f, "hello docrake updated content").unwrap();
+        assert_eq!(incremental_refresh(&db).unwrap(), 1);
+        let conn = index::open_write(&db).unwrap();
+        let tasks = index::take_pending(&conn, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        index::remove_pending(&conn, &tasks[0].path).unwrap();
+        drop(conn);
+
+        // 删除文件后刷新：生成 1 条删除待办
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(incremental_refresh(&db).unwrap(), 1);
+        let conn = index::open_write(&db).unwrap();
+        let tasks = index::take_pending(&conn, 10).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].op, "delete");
+    }
 }

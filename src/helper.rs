@@ -305,14 +305,52 @@ pub fn run_tick(db: &Path) -> i32 {
     code
 }
 
+/// 距上次自动增量扫描是否已超过节流间隔。
+fn should_incremental_scan(conn: &rusqlite::Connection) -> bool {
+    let now = epoch_millis() / 1000;
+    let last: u64 = index::get_meta(conn, "last_incremental_scan_utc")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    now.saturating_sub(last) >= crate::config::INCREMENTAL_SCAN_INTERVAL_SECS
+}
+
 fn run_tick_inner(db: &Path) -> i32 {
     let Ok(conn) = index::open_write(db) else {
         return 2;
     };
-    if index::pending_count(&conn) == 0 {
+    let mut pending = index::pending_count(&conn);
+    let mut budget = HELPER_BUDGET_SECS;
+
+    // 待办为空时，按节流间隔做一次自动增量扫描（search 触发的"越用越新"）
+    if pending == 0 {
+        if should_incremental_scan(&conn) {
+            let now = epoch_millis() / 1000;
+            let _ = index::set_meta(&conn, "last_incremental_scan_utc", &now.to_string());
+            drop(conn);
+            let scan_start = std::time::Instant::now();
+            match crate::commands::index::incremental_refresh(db) {
+                Ok(_) => {
+                    let spent = scan_start.elapsed().as_secs();
+                    budget = HELPER_BUDGET_SECS.saturating_sub(spent);
+                    let c = match index::open_write(db) {
+                        Ok(c) => c,
+                        Err(_) => return 2,
+                    };
+                    pending = index::pending_count(&c);
+                    drop(c);
+                }
+                Err(_) => return 2,
+            }
+        } else {
+            drop(conn);
+        }
+    } else {
+        drop(conn);
+    }
+
+    if pending == 0 || budget == 0 {
         return 0;
     }
-    drop(conn);
 
     let jobs = std::thread::available_parallelism()
         .map(|n| n.get().min(2).max(1))
@@ -323,7 +361,7 @@ fn run_tick_inner(db: &Path) -> i32 {
         jobs,
         DEFAULT_BATCH,
         usize::MAX,
-        HELPER_BUDGET_SECS,
+        budget,
         &progress,
         true, // polite：每批提交后短暂让路给搜索
     ) {
@@ -358,5 +396,18 @@ mod tests {
         std::fs::write(lock_path(&db), format!("99999999\n{}\n", epoch_millis())).unwrap();
         assert!(is_active(&db));
         assert!(!try_acquire_lock(&db));
+    }
+
+    #[test]
+    fn incremental_scan_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let conn = index::open_write(&db).unwrap();
+        assert!(should_incremental_scan(&conn)); // 从未扫描
+        let now = epoch_millis() / 1000;
+        index::set_meta(&conn, "last_incremental_scan_utc", &now.to_string()).unwrap();
+        assert!(!should_incremental_scan(&conn)); // 刚扫过，节流
+        index::set_meta(&conn, "last_incremental_scan_utc", "0").unwrap();
+        assert!(should_incremental_scan(&conn));
     }
 }

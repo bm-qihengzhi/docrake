@@ -78,6 +78,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO meta(key,value) VALUES ('helper_until','0')",
         [],
     )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES ('last_incremental_scan_utc','0')",
+        [],
+    )?;
     Ok(())
 }
 
